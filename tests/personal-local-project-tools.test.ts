@@ -88,6 +88,12 @@ describe('personal-local project and authorization owners', () => {
     const composed = await post('/api/v1/session-plugins/compose', { plugins });
     expect(composed.statusCode, composed.body).toBe(200);
     expect(composed.json().entries).toHaveLength(3);
+    const missing = await post('/api/v1/session-plugins/compose', { plugins: [plugins[1]] });
+    expect(missing.statusCode).toBe(422);
+    expect(missing.json().error).toMatchObject({
+      code: 'session_composition_invalid',
+      message: 'Cordis 会话插件依赖检查未通过。'
+    });
     expect(
       (await post('/api/v1/session-plugins/compose', { plugins: [...plugins, plugins[0]] }))
         .statusCode

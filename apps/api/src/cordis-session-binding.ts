@@ -16,7 +16,7 @@ import {
   type PluginRegistration
 } from '@keeco/plugins';
 import { offeredInSession } from '@keeco/execution-plane';
-import { Inject } from '@keeco/cordis';
+import { Context, FiberState, Inject } from '@keeco/cordis';
 import type { Plugin } from '@keeco/plugin-metadata';
 import { localizedAssetField, sessionPluginSelectionKey } from '@keeco/contracts';
 import type { BoundSessionPlugin } from '@keeco/agent-runtime';
@@ -234,35 +234,13 @@ export async function resolveSessionPluginComposition(
       registration.plugin
     );
   }
-  const providers = new Map<string, string>();
   if (new Set(mcpTools.map((tool) => tool.capability)).size !== mcpTools.length)
     throw new Error('同一个 MCP 插件的多个安装不能同时加入当前会话。');
-  for (const row of composition)
-    for (const service of row.provide) {
-      if (providers.has(service)) throw new Error(`Cordis 服务 ${service} 有多个提供方。`);
-      providers.set(service, row.entry.id);
-    }
-  for (const row of composition)
-    for (const service of row.inject) {
-      if (!providers.has(service) && !offeredInSession(plugins.get(row)).includes(service))
-        throw new Error(`Cordis 插件 ${row.entry.name} 需要 ${service}。`);
-    }
-  const active = new Set<string>();
-  const resolved = new Set<string>();
-  const visit = (row: BoundSessionPlugin) => {
-    if (resolved.has(row.entry.id)) return;
-    if (active.has(row.entry.id)) throw new Error('Cordis 插件依赖存在循环。');
-    active.add(row.entry.id);
-    for (const service of row.inject) {
-      const provider = composition.find(
-        (candidate) => candidate.entry.id === providers.get(service)
-      );
-      if (provider) visit(provider);
-    }
-    active.delete(row.entry.id);
-    resolved.add(row.entry.id);
-  };
-  composition.forEach(visit);
+  try {
+    await assertSessionDependencies(composition, plugins);
+  } catch (cause) {
+    throw new Error('Cordis 会话插件依赖检查未通过。', { cause });
+  }
   const tools = await resolveSessionPlugins(
     options,
     targets,
@@ -278,6 +256,51 @@ export async function resolveSessionPluginComposition(
     { composition, tools: [...tools, ...mcpTools] },
     selectedProducts
   );
+}
+
+async function assertSessionDependencies(
+  composition: readonly BoundSessionPlugin[],
+  plugins: ReadonlyMap<BoundSessionPlugin, Plugin>
+) {
+  const declarations = [];
+  for (const row of composition) {
+    const host = offeredInSession(plugins.get(row));
+    // A declared provider takes precedence over the host fallback, even when blocked.
+    const inject = row.inject.filter(
+      (name) => !host.includes(name) || composition.some((other) => other.provide.includes(name))
+    );
+    if (inject.length || row.provide.length) declarations.push({ inject, provide: row.provide });
+  }
+  if (!declarations.length) return;
+
+  // Declaration names are opaque, including names of Context accessors such as get.
+  const serviceKey = (name: string) => `session-preflight:${name}`;
+  const root = new Context();
+  try {
+    const fibers = declarations.map(({ inject, provide }) =>
+      root.inject(inject.map(serviceKey), (ctx) => {
+        for (const name of provide) ctx.provide(serviceKey(name), true);
+      })
+    );
+    // A provider becoming active can start a previously pending consumer in the same turn.
+    while (fibers.some((fiber) => fiber.inertia)) {
+      await Promise.all(fibers.map((fiber) => fiber.inertia));
+    }
+    await Promise.all(fibers.map((fiber) => fiber.await()));
+    if (fibers.some((fiber) => fiber.state !== FiberState.ACTIVE)) {
+      throw new Error('Cordis 会话插件依赖未满足。');
+    }
+  } catch (cause) {
+    try {
+      await root.fiber.dispose();
+    } catch (cleanupError) {
+      throw new AggregateError([cause, cleanupError], 'Cordis 依赖检查与清理均失败。', {
+        cause: cleanupError
+      });
+    }
+    throw cause;
+  }
+  await root.fiber.dispose();
 }
 
 export async function resolveSessionPlugins(

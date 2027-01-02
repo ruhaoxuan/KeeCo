@@ -40,6 +40,73 @@ describe('Cordis session composition (no tool projection)', () => {
     }
   });
 
+  it('checks session declarations without starting business plugins or sharing services across checks', async () => {
+    const root = new Context();
+    const apply = vi.fn();
+    const modules = [
+      { name: 'reader', inject: ['report'], provide: [] },
+      { name: 'reporter', inject: ['source'], provide: ['report'] },
+      { name: 'source', inject: ['sessionCapabilities'], provide: ['source'] },
+      { name: 'alternate', inject: [], provide: ['source'] },
+      { name: 'loop', inject: ['report'], provide: ['source'] },
+      { name: 'self', inject: ['source'], provide: ['source'] },
+      { name: 'duplicate', inject: [], provide: ['source', 'source'] },
+      { name: 'pair', inject: [], provide: ['source', 'get'] },
+      { name: 'consumer', inject: ['get', 'source'], provide: [] },
+      { name: 'override', inject: ['report'], provide: ['sessionCapabilities'] }
+    ];
+    const application = openComposition(
+      root,
+      modules.map(({ name }) => ({ id: name, name }))
+    );
+    try {
+      await application.mountAll(
+        modules.map(({ name, inject, provide }) => ({
+          name,
+          plugin: { apply() {}, session: { plugin: { inject, provide, apply } } }
+        }))
+      );
+      const documents = withSessionExecutions(bundledPluginCatalog(application.snapshot()), [], []);
+      const resolve = (...names: string[]) =>
+        resolveSessionPluginComposition(
+          null,
+          [],
+          {
+            subject: { kind: 'user', id: 'user' },
+            tenantId: 'tenant',
+            workspaceId: 'workspace',
+            delegatedBy: null,
+            source: 'http-session'
+          },
+          names.map(
+            (name) =>
+              documents.find((d) => d.sessionModule?.entryId === name)!.sessionExecution!.selection
+          ),
+          async () => documents,
+          application
+        );
+      const failure = 'Cordis 会话插件依赖检查未通过。';
+      await Promise.all([
+        expect(resolve('reader', 'reporter', 'source')).resolves.toMatchObject({ tools: [] }),
+        expect(resolve('reader', 'reporter')).rejects.toThrow(failure),
+        expect(resolve('reporter', 'loop')).rejects.toThrow(failure),
+        expect(resolve('self')).rejects.toThrow(failure),
+        expect(resolve('duplicate')).rejects.toThrow(failure),
+        expect(resolve('consumer', 'pair')).resolves.toMatchObject({
+          composition: [{ inject: ['get', 'source'] }, { provide: ['source', 'get'] }]
+        }),
+        expect(resolve('consumer', 'source')).rejects.toThrow(failure),
+        expect(resolve('pair', 'alternate')).rejects.toThrow(failure),
+        expect(resolve('source', 'alternate')).rejects.toThrow(failure),
+        expect(resolve('source', 'reporter', 'override')).rejects.toThrow(failure)
+      ]);
+      expect(apply).not.toHaveBeenCalled();
+    } finally {
+      await application.dispose();
+      await root.fiber.dispose();
+    }
+  });
+
   it('resolves a selected Bundle through its live owner on each dispatch without catalog discovery', async () => {
     const root = new Context();
     const application = openComposition(root, []);
